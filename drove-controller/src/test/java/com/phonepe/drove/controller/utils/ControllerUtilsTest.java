@@ -31,6 +31,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.when;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
@@ -40,6 +41,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 import com.phonepe.drove.common.discovery.leadership.LeadershipObserver;
 import com.phonepe.drove.controller.ControllerTestUtils;
@@ -77,6 +79,9 @@ import com.phonepe.drove.models.common.ClusterState;
 import com.phonepe.drove.models.common.ClusterStateData;
 import com.phonepe.drove.models.common.HTTPVerb;
 import com.phonepe.drove.models.common.Protocol;
+import com.phonepe.drove.models.config.ConfigSpec;
+import com.phonepe.drove.models.config.impl.ExecutorLocalFileConfigSpec;
+import com.phonepe.drove.models.config.impl.InlineConfigSpec;
 import com.phonepe.drove.models.info.ExecutorResourceSnapshot;
 import com.phonepe.drove.models.info.GPUInfo;
 import com.phonepe.drove.models.info.nodedata.ControllerNodeData;
@@ -97,6 +102,9 @@ import com.phonepe.drove.models.task.TaskSpec;
 import com.phonepe.drove.models.taskinstance.TaskState;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import dev.failsafe.RetryPolicy;
 import io.dropwizard.util.Duration;
@@ -621,11 +629,66 @@ class ControllerUtilsTest {
         assertTrue(errors.isEmpty());
     }
 
+    @ParameterizedTest(name = "[{index}] volume={0} allowed={1} block={2} => violations={3}")
+    @MethodSource("whitelistedVolumeArgs")
+    void testWhitelistedVolumes(String hostPath, List<String> allowedDirs,
+                                boolean blockHostMounts, int expectedViolations) {
+        val profile = ContainerSecurityProfile.builder()
+                .policyName("test")
+                .allowedMountDirs(allowedDirs)
+                .defaultBlockHostMounts(blockHostMounts)
+                .build();
+        val volumes = List.of(
+                new MountedVolume("/container/mount", hostPath,
+                        MountedVolume.MountMode.READ_ONLY));
+        val errors = ControllerUtils.ensureWhitelistedVolumes(volumes, profile);
+        assertEquals(expectedViolations, errors.size());
+        if (expectedViolations > 0) {
+            assertTrue(errors.get(0).contains(hostPath));
+        }
+    }
+
+    @ParameterizedTest(name = "[{index}] path={0} valid={1}")
+    @MethodSource("httpCheckPathArgs")
+    void testValidateHttpCheckPath(String path, boolean valid) {
+        assertEquals(valid, ControllerUtils.validateHttpCheckPath(path).isEmpty());
+    }
+
     @Test
     void testCmdlArgsNull() {
         val profile = ContainerSecurityProfile.DEFAULT;
         val errors = ControllerUtils.ensureCmdlArgs(null, profile);
         assertTrue(errors.isEmpty());
+    }
+
+    @ParameterizedTest(name = "[{index}] path={0} allowed={1} => violations={2}")
+    @MethodSource("configHostDirArgs")
+    void testAllowedConfigHostDirs(String hostPath, List<String> allowedDirs,
+                                   int expectedViolations) {
+        val profile = ContainerSecurityProfile.builder()
+                .policyName("test")
+                .allowedConfigHostDirs(allowedDirs)
+                .build();
+        val configs = List.of((ConfigSpec) new ExecutorLocalFileConfigSpec(
+                "/files/config.txt", hostPath));
+        val errors = ControllerUtils.ensureAllowedConfigHostDirs(configs, profile);
+
+        assertEquals(expectedViolations, errors.size());
+        if (expectedViolations > 0) {
+            assertTrue(errors.get(0).contains(hostPath));
+        }
+    }
+
+    @Test
+    void testAllowedConfigHostDirsIgnoresNonLocalConfigs() {
+        val profile = ContainerSecurityProfile.builder()
+                .policyName("test")
+                .allowedConfigHostDirs(List.of())
+                .build();
+        val configs = List.of((ConfigSpec) new InlineConfigSpec(
+                "/files/drove.txt", "Drove Test".getBytes(StandardCharsets.UTF_8)));
+        assertTrue(ControllerUtils.ensureAllowedConfigHostDirs(configs, profile).isEmpty());
+        assertTrue(ControllerUtils.ensureAllowedConfigHostDirs(null, profile).isEmpty());
     }
 
     @Test
@@ -739,6 +802,57 @@ class ControllerUtilsTest {
         val summary = ControllerUtils.summarizeResources(List.of(executor));
         assertEquals(0, summary.getTotalGpus(), "Should have 0 total GPUs");
         assertTrue(summary.getGpuVendorCounts().isEmpty(), "GPU vendor counts should be empty");
+    }
+
+    private static Stream<Arguments> whitelistedVolumeArgs() {
+        return Stream.of(
+                // Inside allowed dir
+                Arguments.of("/srv/workloads/app", List.of("/srv/workloads"), false, 0),
+                // Sibling prefix must not pass (component-wise check)
+                Arguments.of("/srv/workloads-private/app", List.of("/srv/workloads"), false, 1),
+                // Outside allowed dir
+                Arguments.of("/etc/passwd", List.of("/srv/workloads"), false, 1),
+                // Traversal that escapes the allowed dir
+                Arguments.of("/srv/workloads/../etc", List.of("/srv/workloads"), false, 1),
+                // Traversal that stays inside the allowed dir
+                Arguments.of("/srv/workloads/a/../app", List.of("/srv/workloads"), false, 0),
+                // Empty allowlist, block disabled: legacy allow-all behavior
+                Arguments.of("/var/run/docker.sock", List.of(), false, 0),
+                // Empty allowlist, block enabled: deny all host mounts
+                Arguments.of("/var/run/docker.sock", List.of(), true, 1));
+    }
+
+    private static Stream<Arguments> httpCheckPathArgs() {
+        return Stream.of(
+                Arguments.of("/health", true),
+                Arguments.of("/a/b?x=1", true),
+                // Does not start with /
+                Arguments.of("health", false),
+                Arguments.of("", false),
+                Arguments.of(null, false),
+                // Authority/credential injection
+                Arguments.of("/health@127.0.0.1:9000", false),
+                // Scheme injection
+                Arguments.of("/x://evil", false),
+                // Backslash tricks
+                Arguments.of("/x\\y", false));
+    }
+
+
+    private static Stream<Arguments> configHostDirArgs() {
+        return Stream.of(
+                // Path inside default whitelisted dir
+                Arguments.of("/tmp/drove/app.conf", List.of("/tmp/drove"), 0),
+                // Path outside whitelist
+                Arguments.of("/etc/passwd", List.of("/tmp/drove"), 1),
+                // Whitelist must be component-wise, not prefix-wise
+                Arguments.of("/tmp/drove-evil/app.conf", List.of("/tmp/drove"), 1),
+                // Multiple allowed dirs, path matches the second
+                Arguments.of("/var/lib/app/app.conf", List.of("/tmp/drove", "/var/lib"), 0),
+                // Normalization prevents traversal escape
+                Arguments.of("/tmp/drove/../etc/passwd", List.of("/tmp/drove"), 1),
+                // Traversal that stays inside the allowed dir
+                Arguments.of("/tmp/drove/sub/../app.conf", List.of("/tmp/drove"), 0));
     }
 
     private ExecutorHostInfo buildExecutorWithGpu(String executorId, Map<String, String> gpuModels) {

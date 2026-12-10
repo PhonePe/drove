@@ -65,6 +65,7 @@ import com.phonepe.drove.models.common.HTTPCallSpec;
 import com.phonepe.drove.models.config.ConfigSpec;
 import com.phonepe.drove.models.config.ConfigSpecVisitorAdapter;
 import com.phonepe.drove.models.config.impl.ControllerHttpFetchConfigSpec;
+import com.phonepe.drove.models.config.impl.ExecutorLocalFileConfigSpec;
 import com.phonepe.drove.models.config.impl.InlineConfigSpec;
 import com.phonepe.drove.models.info.nodedata.ControllerNodeData;
 import com.phonepe.drove.models.info.nodedata.ExecutorNodeData;
@@ -104,6 +105,7 @@ import lombok.extern.slf4j.Slf4j;
 import lombok.val;
 
 import jakarta.ws.rs.core.Response;
+import java.nio.file.Paths;
 import java.util.*;
 import java.util.function.Supplier;
 
@@ -638,6 +640,7 @@ public class ControllerUtils {
         error.addAll(ensureWhitelistedVolumes(deploymentSpec.getVolumes(), profile));
         error.addAll(ensureCmdlArgs(deploymentSpec.getArgs(), profile));
         error.addAll(checkDeviceDisabled(deploymentSpec.getDevices(), profile));
+        error.addAll(ensureAllowedConfigHostDirs(deploymentSpec.getConfigs(), profile));
         return error;
     }
 
@@ -1057,10 +1060,11 @@ public class ControllerUtils {
                 .accept(new CheckModeSpecVisitor<>() {
                     @Override
                     public Optional<String> visit(HTTPCheckModeSpec httpCheck) {
-                        return ports.containsKey(httpCheck.getPortName())
-                               ? Optional.empty()
-                               : Optional.of("Invalid port name for health check: " + httpCheck.getPortName()
+                        if (!ports.containsKey(httpCheck.getPortName())) {
+                            return Optional.of("Invalid port name for health check: " + httpCheck.getPortName()
                                                      + ". Available ports: " + ports.keySet());
+                        }
+                        return validateHttpCheckPath(httpCheck.getPath());
                     }
 
                     @Override
@@ -1068,6 +1072,20 @@ public class ControllerUtils {
                         return Optional.empty();
                     }
                 });
+    }
+
+    public static Optional<String> validateHttpCheckPath(String path) {
+        if (Strings.isNullOrEmpty(path) || !path.startsWith("/")) {
+            return Optional.of("Health check path must start with '/': " + path);
+        }
+        //A path with these characters can change the URI authority or scheme
+        //when it is appended to the host. Reject them outright.
+        for (val forbidden : new char[]{'@', '\\', ':'}) {
+            if (path.indexOf(forbidden) >= 0) {
+                return Optional.of("Health check path contains forbidden character '" + forbidden + "': " + path);
+            }
+        }
+        return Optional.empty();
     }
 
     public static List<String> validateExposureSpec(final ApplicationSpec spec,
@@ -1461,16 +1479,27 @@ public class ControllerUtils {
 
     public static List<String> ensureWhitelistedVolumes(
             Collection<MountedVolume> volumes, ContainerSecurityProfile securityProfile) {
-        val whitelistedDirs = securityProfile.getAllowedMountDirs();
-        if (null != volumes && !whitelistedDirs.isEmpty()) {
-            return volumes.stream()
-                    .filter(volume -> whitelistedDirs.stream()
-                            .noneMatch(dir -> volume.getPathOnHost().startsWith(dir)))
-                    .map(volume -> "Volume mount requested on non whitelisted host directory: "
-                            + volume.getPathOnHost())
-                    .toList();
+        if (null == volumes || volumes.isEmpty()) {
+            return List.of();
         }
-        return List.of();
+        val whitelistedDirs = Objects.requireNonNullElse(securityProfile.getAllowedMountDirs(),
+                                                         List.<String>of());
+        val blockHostMounts = Objects.requireNonNullElse(securityProfile.getDefaultBlockHostMounts(),
+                                                         Boolean.FALSE);
+        if (whitelistedDirs.isEmpty()) {
+            if (blockHostMounts) {
+                return volumes.stream()
+                        .map(volume -> "Volume mount requested on non whitelisted host directory: "
+                                + volume.getPathOnHost())
+                        .toList();
+            }
+            return List.of();
+        }
+        return volumes.stream()
+                .filter(volume -> !isWithinAllowedDir(volume.getPathOnHost(), whitelistedDirs))
+                .map(volume -> "Volume mount requested on non whitelisted host directory: "
+                        + volume.getPathOnHost())
+                .toList();
     }
 
     public static List<String> ensureCmdlArgs(
@@ -1487,7 +1516,7 @@ public class ControllerUtils {
     }
 
     public static List<String> checkDeviceDisabled(
-            List<DeviceSpec> devices, 
+            List<DeviceSpec> devices,
             ContainerSecurityProfile securityProfile) {
         val deviceEnabled = securityProfile.getEnableRawDeviceAccess();
         if (!deviceEnabled && null != devices && !devices.isEmpty()) {
@@ -1495,5 +1524,36 @@ public class ControllerUtils {
                                    "To enable, set enableRawDeviceAccess: true in controller options.");
         }
         return List.of();
+    }
+
+    public static List<String> ensureAllowedConfigHostDirs(
+            List<ConfigSpec> configs, ContainerSecurityProfile securityProfile) {
+        val allowedDirs = Objects.requireNonNullElse(securityProfile.getAllowedConfigHostDirs(),
+                                                    List.<String>of());
+        val configList = Objects.requireNonNullElse(configs, List.<ConfigSpec>of());
+        val localFiles = configList.stream()
+                .map(configSpec -> configSpec.accept(new ConfigSpecVisitorAdapter<String>() {
+                    @Override
+                    public String visit(ExecutorLocalFileConfigSpec executorLocalFileConfig) {
+                        return executorLocalFileConfig.getFilePathOnHost();
+                    }
+                }))
+                .filter(Objects::nonNull)
+                .toList();
+        if (localFiles.isEmpty()) {
+            return List.of();
+        }
+        return localFiles.stream()
+                .filter(path -> !isWithinAllowedDir(path, allowedDirs))
+                .map(path -> "Config host dir access requested on non whitelisted host path: "
+                        + path + ". Allowed directories: " + allowedDirs)
+                .toList();
+    }
+
+    static boolean isWithinAllowedDir(String path, List<String> allowedDirs) {
+        val normalized = Paths.get(path).normalize();
+        return allowedDirs.stream()
+                .map(dir -> Paths.get(dir).normalize())
+                .anyMatch(allowedDir -> normalized.startsWith(allowedDir));
     }
 }
