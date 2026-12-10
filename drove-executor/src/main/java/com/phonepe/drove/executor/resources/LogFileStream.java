@@ -202,8 +202,11 @@ public class LogFileStream {
                 return error("Log read request to out of bounds directory: " + actualPath);
             }
             val extractedFileName = FilenameUtils.getName(fileName);
-            val fullPath = logPath + "/" + extractedFileName;
-            val logFile = new File(fullPath);
+            val fullPath = new File(logPath).toPath()
+                    .resolve(extractedFileName)
+                    .normalize()
+                    .toFile();
+            val logFile = fullPath;
             val canonicalFilePath = logFile.getCanonicalPath();
             if (!canonicalFilePath.startsWith(basePath)) {
                 return error("Log read request to out of bounds file: " + canonicalFilePath);
